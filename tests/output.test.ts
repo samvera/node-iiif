@@ -1,7 +1,7 @@
 /// <reference types="jest" />
 'use strict';
 
-import { describe, it, beforeEach, afterEach, expect } from '@jest/globals';
+import { describe, it, beforeEach, afterEach, expect, jest } from '@jest/globals';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -233,4 +233,260 @@ describe('execute() with an invalid output option', () => {
       ).rejects.toThrow(IIIFError);
     }
   );
+});
+
+// A stream that records whether it was written to, ended or destroyed, so we
+// can assert that a caller-supplied stream is left alone when nothing is sent.
+const trackedStream = () => {
+  const stream = new PassThrough();
+  const contents = collect(stream);
+  const events: string[] = [];
+  stream.on('data', () => events.includes('data') || events.push('data'));
+  stream.on('finish', () => events.push('finish'));
+  stream.on('close', () => events.push('close'));
+  return { stream, contents, events };
+};
+
+const untouched = (stream: PassThrough, events: string[]) => {
+  expect(events).toEqual([]);
+  expect(stream.writableEnded).toBe(false);
+  expect(stream.destroyed).toBe(false);
+};
+
+describe('execute() onContent hook', () => {
+  it('fires with the content metadata before the first byte is written', async () => {
+    const { stream, events } = trackedStream();
+    const seen: unknown[] = [];
+    const result = await processor(`${v3base}/full/100,/0/default.png`).execute({
+      output: stream,
+      onContent: (meta) => {
+        events.push('onContent');
+        seen.push(meta);
+      }
+    });
+
+    expect(events.slice(0, 2)).toEqual(['onContent', 'data']);
+    expect(seen).toEqual([
+      {
+        type: 'content',
+        contentType: 'image/png',
+        canonicalLink:
+          'https://example.org/iiif/3/ab/cd/ef/gh/i/full/100,52/0/default.png',
+        profileLink: 'https://iiif.io/api/image/3/level2.json'
+      }
+    ]);
+    const { location: _location, ...resultMeta } = result as any;
+    expect(resultMeta).toEqual(seen[0]);
+  });
+
+  it('fires before info.json is written', async () => {
+    const { stream, events } = trackedStream();
+    const seen: unknown[] = [];
+    await processor(`${v3base}/info.json`).execute({
+      output: stream,
+      onContent: (meta) => {
+        events.push('onContent');
+        seen.push(meta);
+      }
+    });
+    expect(events.slice(0, 2)).toEqual(['onContent', 'data']);
+    expect(seen).toEqual([
+      { type: 'content', contentType: 'application/ld+json' }
+    ]);
+  });
+
+  it('waits for an async hook before writing', async () => {
+    const { stream, events } = trackedStream();
+    await processor(`${v3base}/full/100,/0/default.png`).execute({
+      output: stream,
+      onContent: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        events.push('onContent');
+      }
+    });
+    expect(events.slice(0, 2)).toEqual(['onContent', 'data']);
+  });
+
+  it('fires once before returning a buffered body', async () => {
+    const calls: unknown[] = [];
+    const result = await processor(`${v3base}/full/100,/0/default.png`).execute({
+      onContent: (meta) => {
+        calls.push(meta);
+      }
+    });
+    expect(Buffer.isBuffer((result as any).body)).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect((calls[0] as any).contentType).toBe('image/png');
+  });
+
+  it('does not open the output if the hook throws', async () => {
+    const { stream, events } = trackedStream();
+    await expect(
+      processor(`${v3base}/full/100,/0/default.png`).execute({
+        output: stream,
+        onContent: () => {
+          throw new Error('nope');
+        }
+      })
+    ).rejects.toThrow('nope');
+    untouched(stream, events);
+
+    const filename = path.join(tmpDir, 'out.png');
+    await expect(
+      processor(`${v3base}/full/100,/0/default.png`).execute({
+        output: filename,
+        onContent: () => {
+          throw new Error('nope');
+        }
+      })
+    ).rejects.toThrow('nope');
+    expect(fs.existsSync(filename)).toBe(false);
+  });
+
+  it('throws an IIIFError for a non-function hook', async () => {
+    await expect(
+      processor(`${v3base}/full/max/0/default.png`).execute({
+        onContent: 'nope' as any
+      })
+    ).rejects.toThrow(IIIFError);
+  });
+});
+
+describe('execute() output stream on non-content results', () => {
+  const onContent = () => {
+    throw new Error('onContent should not be called');
+  };
+
+  it('leaves the stream untouched for a redirect', async () => {
+    const { stream, events } = trackedStream();
+    const result = await processor(v3base).execute({ output: stream, onContent });
+    expect(result.type).toBe('redirect');
+    untouched(stream, events);
+  });
+
+  it('leaves the stream untouched for an invalid request', async () => {
+    const { stream, events } = trackedStream();
+    const result = await processor(
+      `${v3base}/700,0,627,540/max/0/default.png`
+    ).execute({ output: stream, onContent });
+    expect(result.type).toBe('error');
+    untouched(stream, events);
+  });
+
+  it('leaves the stream untouched when the resolver reports not found', async () => {
+    const { stream, events } = trackedStream();
+    const notFound = async () => {
+      throw new IIIFError('Not Found', { statusCode: 404 });
+    };
+    const result = await new Processor(
+      `${v3base}/full/max/0/default.png`,
+      notFound,
+      { pathPrefix }
+    ).execute({ output: stream, onContent });
+    expect(result).toEqual({
+      type: 'error',
+      message: 'Not Found',
+      statusCode: 404
+    });
+    untouched(stream, events);
+  });
+
+  it('leaves the stream untouched when processing fails before output', async () => {
+    // Geometry comes from the geometry function, so the bad input is only
+    // discovered once sharp tries to decode it for the transform.
+    const garbage = async () =>
+      new PassThrough().end(Buffer.from('this is not an image'));
+    const geometryFunction = async () => ({
+      width: 621,
+      height: 327,
+      pages: 1,
+      sizes: [{ width: 621, height: 327 }],
+      tileWidth: 256,
+      tileHeight: 256
+    });
+    const { stream, events } = trackedStream();
+    const filename = path.join(tmpDir, 'out.png');
+    for (const output of [stream, filename]) {
+      await expect(
+        new Processor(`${v3base}/full/100,/0/default.png`, garbage, {
+          pathPrefix,
+          geometryFunction
+        }).execute({ output, onContent })
+      ).rejects.toThrow();
+    }
+    untouched(stream, events);
+    expect(fs.existsSync(filename)).toBe(false);
+  });
+
+  it('destroys the stream when writing fails after output has started', async () => {
+    const output = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(new Error('connection reset'));
+      }
+    });
+    output.on('error', () => {});
+    const started: unknown[] = [];
+    await expect(
+      processor(`${v3base}/full/max/0/default.png`).execute({
+        output,
+        onContent: (meta) => {
+          started.push(meta);
+        }
+      })
+    ).rejects.toThrow('connection reset');
+    expect(started).toHaveLength(1);
+    expect(output.destroyed).toBe(true);
+  });
+});
+
+describe('execute() filename output failing after output has started', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('removes the partially written file', async () => {
+    const filename = path.join(tmpDir, 'out.png');
+    jest.spyOn(fs, 'createWriteStream').mockImplementation(((file: string) => {
+      fs.writeFileSync(file, 'partial');
+      return new Writable({
+        write(_chunk, _encoding, callback) {
+          callback(new Error('disk full'));
+        }
+      }).on('error', () => {});
+    }) as any);
+
+    await expect(
+      processor(`${v3base}/full/100,/0/default.png`).execute({
+        output: filename
+      })
+    ).rejects.toThrow('disk full');
+    expect(fs.existsSync(filename)).toBe(false);
+  });
+});
+
+describe('execute() output stream closed by the consumer', () => {
+  // e.g., an HTTP client disconnecting: the response emits 'close' but no 'error'
+  it('rejects without calling onContent if the stream is already closed', async () => {
+    const output = new PassThrough();
+    output.destroy();
+    const onContent = jest.fn<() => void>();
+    await expect(
+      processor(`${v3base}/full/100,/0/default.png`).execute({
+        output,
+        onContent
+      })
+    ).rejects.toMatchObject({ code: 'ERR_STREAM_PREMATURE_CLOSE' });
+    expect(onContent).not.toHaveBeenCalled();
+  });
+
+  it('rejects instead of hanging if the stream closes mid-write', async () => {
+    const output = new Writable({
+      highWaterMark: 1,
+      write() {
+        // never calls back; the consumer goes away instead
+        setImmediate(() => output.destroy());
+      }
+    });
+    await expect(
+      processor(`${v3base}/full/max/0/default.png`).execute({ output })
+    ).rejects.toMatchObject({ code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  });
 });

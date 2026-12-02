@@ -168,16 +168,45 @@ In addition, certain error conditions may result in the throwing of an `IIIFErro
 `execute()` accepts an optional options object. If `output` is set to a filename or a writable stream, the response body
 is written there instead of being buffered in memory, and the `ContentResult`'s `body` is replaced by a `location`
 member containing the filename or stream that was passed in. The stream is ended once the body has been written.
-Redirect and error results are returned unchanged, and nothing is written.
 
 ```typescript
 const result = await processor.execute({ output: "/tmp/tile.jpg" });
 // => { type: "content", contentType: "image/jpeg", canonicalLink, profileLink, location: "/tmp/tile.jpg" }
-
-const result = await processor.execute({ output: response }); // e.g., an http.ServerResponse
 ```
 
-Passing anything other than a non-empty string or a writable stream as `output` throws an `IIIFError`.
+Because the body may start flowing before `execute()` resolves, anything that has to go out ahead of it, such as HTTP
+headers, belongs in the `onContent` callback. It receives the content metadata (`type`, `contentType`, and, for images,
+`canonicalLink` and `profileLink`) and is called (and awaited) just before the first byte is written. It is also called
+when no `output` is given, just before `execute()` resolves.
+
+```typescript
+const result = await processor.execute({
+  output: res, // an http.ServerResponse
+  onContent: ({ contentType, canonicalLink, profileLink }) => {
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Link", [`<${canonicalLink}>;rel="canonical"`, `<${profileLink}>;rel="profile"`]);
+  }
+});
+if (result.type === "redirect") { /* respond with a redirect */ }
+if (result.type === "error") { /* respond with result.statusCode */ }
+```
+
+What happens to the output for each outcome:
+
+- **Content**: `onContent` is called, then the body is written and the stream ended (or the file closed).
+- **Redirect or error result**: these are determined before anything is written. `onContent` is not called, no file is
+  created, and a stream is left open and untouched, so you can still send a normal response on it.
+- **Failure before the first byte** (e.g., the source image can't be decoded, or `onContent` throws): `execute()`
+  rejects, and the output is left untouched as above.
+- **Failure after the first byte** (e.g., a write error or a disconnected client): `execute()` rejects, the stream is
+  destroyed, and a partially written file is removed. With HTTP, the headers have already been sent, so the client sees a
+  truncated response.
+- **Stream already closed or closed early** (e.g., the HTTP client went away): `execute()` rejects with an error whose
+  `code` is `ERR_STREAM_PREMATURE_CLOSE`. If the stream was already closed before writing, `onContent` is not called.
+
+Passing anything other than a non-empty string or a writable stream as `output`, or a non-function as `onContent`,
+throws an `IIIFError`. See [`examples/tiny-iiif`](examples/tiny-iiif/iiif.ts) for a complete server that streams
+responses.
 
 #### Promise
 ```typescript

@@ -5,6 +5,9 @@ Only features and major fixes are listed. Everything else can be considered a mi
 ##### v8.1.0
 - `Processor.execute()` accepts an optional `{ output }` option (a filename or writable stream).
   When given, the body is written to the output and the result has a `location` member in place of `body`
+- `Processor.execute()` accepts an optional `onContent` callback, called with the content metadata just before
+  the body is written, so callers streaming to an HTTP response can set headers first
+- The tiny-iiif example streams responses instead of buffering them
 
 ##### v8.0.0
 - **BREAKING CHANGE**: `DimensionFunction` has been replaced with `GeometryFunction`, changing

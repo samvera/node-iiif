@@ -9,6 +9,7 @@ export {
 export {
   ImageGeometry,
   ContentResult,
+  ContentMetadata,
   ContentLocationResult,
   ExecuteOptions,
   OutputTarget,
