@@ -41,12 +41,25 @@ export type MaxDimensions = {
 
 export type Quality = 'color' | 'gray' | 'bitonal' | 'default';
 
-export type ContentResult = {
+type ContentResultBase = {
   type: 'content';
   canonicalLink?: string;
   profileLink?: string;
   contentType: string;
+};
+
+export type ContentResult = ContentResultBase & {
   body: Buffer | string;
+};
+
+export type OutputTarget = string | NodeJS.WritableStream;
+
+export type ContentLocationResult = ContentResultBase & {
+  location: OutputTarget;
+};
+
+export type ExecuteOptions = {
+  output?: OutputTarget;
 };
 
 export type RedirectResult = {
@@ -61,3 +74,8 @@ export type ErrorResult = {
 };
 
 export type ProcessorResult = ContentResult | RedirectResult | ErrorResult;
+
+export type OutputProcessorResult =
+  | ContentLocationResult
+  | RedirectResult
+  | ErrorResult;

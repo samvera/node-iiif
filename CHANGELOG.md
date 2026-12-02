@@ -2,6 +2,10 @@
 
 Only features and major fixes are listed. Everything else can be considered a minor bugfix or maintenance release.
 
+##### v8.1.0
+- `Processor.execute()` accepts an optional `{ output }` option (a filename or writable stream).
+  When given, the body is written to the output and the result has a `location` member in place of `body`
+
 ##### v8.0.0
 - **BREAKING CHANGE**: `DimensionFunction` has been replaced with `GeometryFunction`, changing
   both the option name and the shape of the expected return value

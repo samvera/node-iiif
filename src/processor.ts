@@ -1,6 +1,9 @@
 import Debug from 'debug';
+import fs from 'fs';
 import mime from 'mime-types';
 import path from 'path';
+import { Readable } from 'stream';
+import { pipeline as pipelineAsync } from 'stream/promises';
 import sharp, { type Sharp, type Create } from 'sharp';
 import { calculateGeometry, readGeometry } from './geometry';
 import { Operations } from './transform';
@@ -11,7 +14,11 @@ import type {
   ImageGeometry,
   ProcessorResult,
   ContentResult,
+  ContentLocationResult,
   ErrorResult,
+  ExecuteOptions,
+  OutputProcessorResult,
+  OutputTarget,
   RedirectResult
 } from './types';
 import type { VersionModule } from './contracts';
@@ -20,6 +27,28 @@ const debug = Debug('iiif-processor:main');
 const debugv = Debug('verbose:iiif-processor');
 
 const defaultpathPrefix = '/iiif/{{version}}/';
+
+function isOutputTarget(output: unknown): output is OutputTarget {
+  if (typeof output === 'string') return output.length > 0;
+  return (
+    !!output &&
+    typeof (output as NodeJS.WritableStream).write === 'function' &&
+    typeof (output as NodeJS.WritableStream).end === 'function'
+  );
+}
+
+async function writeOutput(
+  source: NodeJS.ReadableStream | Buffer | string,
+  output: OutputTarget
+) {
+  const readable =
+    typeof source === 'string' || Buffer.isBuffer(source)
+      ? Readable.from([source])
+      : source;
+  const destination =
+    typeof output === 'string' ? fs.createWriteStream(output) : output;
+  await pipelineAsync(readable, destination);
+}
 
 function getIiifVersion(url: string, template: string) {
   const { origin, pathname } = new URL(url);
@@ -201,7 +230,7 @@ export class Processor {
     return this.imageGeometry;
   }
 
-  async infoJson() {
+  async infoJson(output?: OutputTarget) {
     const geometry = await this.geometry(true);
     const uri = new URL(this.baseUrl);
     // Node's URL has readonly pathname in types; construct via join on new URL
@@ -219,6 +248,14 @@ export class Processor {
     const body = JSON.stringify(doc, (_key, value) =>
       value?.constructor === Set ? [...value] : value
     );
+    if (output) {
+      await writeOutput(body, output);
+      return {
+        type: 'content',
+        contentType: 'application/ld+json',
+        location: output
+      } as ContentLocationResult;
+    }
     return {
       type: 'content',
       contentType: 'application/ld+json',
@@ -270,7 +307,7 @@ export class Processor {
     ]);
   }
 
-  async iiifImage() {
+  async iiifImage(output?: OutputTarget) {
     debugv('Request %s', this.request);
     const geometry = await this.geometry();
     const operations = this.operations(geometry);
@@ -283,26 +320,51 @@ export class Processor {
       if (this.debugBorder) {
         transformed = await this.applyBorder(transformed);
       }
+      if (output) {
+        debug('writing to output');
+        await writeOutput(transformed, output);
+        return undefined;
+      }
       debug('converting to buffer');
       return await transformed.toBuffer();
     });
-    debug('returning %d bytes', (result as Buffer).length);
     debug('baseUrl', this.baseUrl);
 
     const canonicalUrl = new URL(
       path.join(this.id, operations.canonicalPath()),
       this.baseUrl
     );
-    return {
-      type: 'content',
+    const meta = {
+      type: 'content' as const,
       canonicalLink: canonicalUrl.toString(),
       profileLink: this.Implementation.profileLink,
-      contentType: mime.lookup(this.format) as string,
-      body: result as Buffer
-    } as ContentResult;
+      contentType: mime.lookup(this.format) as string
+    };
+    if (output) {
+      return { ...meta, location: output } as ContentLocationResult;
+    }
+    debug('returning %d bytes', (result as Buffer).length);
+    return { ...meta, body: result as Buffer } as ContentResult;
   }
 
-  async execute(): Promise<ProcessorResult> {
+  execute(
+    options?: ExecuteOptions & { output?: undefined }
+  ): Promise<ProcessorResult>;
+  execute(
+    options: ExecuteOptions & { output: OutputTarget }
+  ): Promise<OutputProcessorResult>;
+  execute(
+    options?: ExecuteOptions
+  ): Promise<ProcessorResult | OutputProcessorResult>;
+  async execute(
+    options: ExecuteOptions = {}
+  ): Promise<ProcessorResult | OutputProcessorResult> {
+    const { output } = options;
+    if (output !== undefined && !isOutputTarget(output)) {
+      throw new IIIFError(
+        'output option must be a filename or a writable stream'
+      );
+    }
     try {
       if (this.format === undefined && this.info === undefined) {
         debug('No format or info.json requested; redirecting to info.json');
@@ -316,10 +378,10 @@ export class Processor {
       }
 
       if (this.filename === 'info.json') {
-        return await this.infoJson();
+        return await this.infoJson(output);
       }
 
-      return await this.iiifImage();
+      return await this.iiifImage(output);
     } catch (err) {
       if (err instanceof IIIFError) {
         debug('IIIFError caught: %j', err);

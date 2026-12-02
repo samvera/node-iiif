@@ -163,6 +163,22 @@ Primary processing is handled through the `Processor` class's `execute()` method
 
 In addition, certain error conditions may result in the throwing of an `IIIFError`, which also includes `statusCode` and `message` properties.
 
+#### Writing output to a file or stream
+
+`execute()` accepts an optional options object. If `output` is set to a filename or a writable stream, the response body
+is written there instead of being buffered in memory, and the `ContentResult`'s `body` is replaced by a `location`
+member containing the filename or stream that was passed in. The stream is ended once the body has been written.
+Redirect and error results are returned unchanged, and nothing is written.
+
+```typescript
+const result = await processor.execute({ output: "/tmp/tile.jpg" });
+// => { type: "content", contentType: "image/jpeg", canonicalLink, profileLink, location: "/tmp/tile.jpg" }
+
+const result = await processor.execute({ output: response }); // e.g., an http.ServerResponse
+```
+
+Passing anything other than a non-empty string or a writable stream as `output` throws an `IIIFError`.
+
 #### Promise
 ```typescript
 import { Processor } from "iiif-processor";

@@ -9,8 +9,12 @@ export {
 export {
   ImageGeometry,
   ContentResult,
+  ContentLocationResult,
+  ExecuteOptions,
+  OutputTarget,
   RedirectResult,
   ErrorResult,
-  ProcessorResult
+  ProcessorResult,
+  OutputProcessorResult
 } from './types';
 export { Versions } from './versions';
