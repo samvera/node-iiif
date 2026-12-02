@@ -1,5 +1,5 @@
 import { App } from '@tinyhttp/app';
-import { Processor, IIIFError, ProcessorResult } from 'iiif-processor';
+import { Processor, IIIFError, ContentMetadata } from 'iiif-processor';
 import fs from 'fs';
 import path from 'path';
 import { iiifImagePath, iiifpathPrefix, fileTemplate } from './config';
@@ -13,6 +13,9 @@ const streamImageFromFile = async ({ id }: { id: string }) => {
   return fs.createReadStream(file);
 };
 
+const sendText = (res: any, statusCode: number, message: string) =>
+  res.set('Content-Type', 'text/plain').status(statusCode).send(message);
+
 const render = async (req: any, res: any) => {
   try {
     const iiifUrl = `${req.protocol}://${req.get('host')}${req.path}`;
@@ -20,30 +23,43 @@ const render = async (req: any, res: any) => {
       pathPrefix: iiifpathPrefix,
       debugBorder: !!process.env.DEBUG_IIIF_BORDER
     });
-    const result: ProcessorResult = await iiifProcessor.execute();
+
+    // The processor writes the body straight to the response, so the headers
+    // have to be set in onContent, which runs just before the first byte is
+    // written. The processor ends the response when the body is complete.
+    const result = await iiifProcessor.execute({
+      output: res,
+      onContent: ({ contentType, canonicalLink, profileLink }: ContentMetadata) => {
+        res.setHeader('Content-Type', contentType);
+        res.status(200);
+        const links = [
+          canonicalLink && `<${canonicalLink}>;rel="canonical"`,
+          profileLink && `<${profileLink}>;rel="profile"`
+        ].filter(Boolean);
+        if (links.length > 0) res.set('Link', links);
+      }
+    });
+
+    // Redirects and errors are decided before anything is written, so the
+    // response is still untouched and can be sent as usual.
     switch (result.type) {
-      case 'content':
-        return res
-          .set('Content-Type', result.contentType)
-          .set('Link', [
-            `<${result.canonicalLink}>;rel="canonical"`,
-            `<${result.profileLink}>;rel="profile"`
-          ])
-          .status(200)
-          .send(result.body);
       case 'redirect':
         return res.redirect(result.location, 303);
       case 'error':
-        return res
-          .set('Content-Type', 'text/plain')
-          .status(result.statusCode)
-          .send(result.message);
+        return sendText(res, result.statusCode, result.message);
     }
   } catch (err) {
-    return res
-      .set('Content-Type', 'text/plain')
-      .status(err.statusCode || 500)
-      .send(err.message);
+    if (err.code === 'ERR_STREAM_PREMATURE_CLOSE') {
+      // The client went away; there is no one left to respond to.
+      return;
+    }
+    if (res.headersSent) {
+      // Streaming had already started, so a status can no longer be sent. The
+      // processor has destroyed the response; the client sees a truncated body.
+      console.error(`Error while streaming ${req.path}:`, err);
+      return;
+    }
+    return sendText(res, err.statusCode || 500, err.message);
   }
 };
 
